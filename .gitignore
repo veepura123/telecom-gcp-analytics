@@ -1,7 +1,43 @@
+# Environment & secrets
 .env
+.env.*
+*.json.key
+*-credentials.json
+application_default_credentials.json
+service_account*.json
+gcloud/
+
+# Python
 __pycache__/
+*.py[cod]
+*.pyo
+venv/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Terraform
 *.tfstate
 *.tfstate.backup
 .terraform/
-venv/
+*.tfvars
+override.tf
+override.tf.json
+
+# Logs & temp
 *.log
+*.tmp
+/tmp/
+
+# Data files (sample CSVs may contain PII)
+data/sample_batch/
+data/*.csv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Claude Code internals
+.claude/
