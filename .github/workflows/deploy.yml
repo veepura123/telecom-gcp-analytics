@@ -1,0 +1,108 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "dags/**"
+      - "dataflow/**"
+      - "terraform/**"
+
+env:
+  PROJECT_ID: telecom-analytics-platform
+  REGION: us-central1
+  COMPOSER_ENV: telecom-composer
+
+jobs:
+  # ── 1. Deploy DAG and Dataflow pipeline files to Composer GCS bucket ──────
+  deploy-dags:
+    name: Deploy to Composer
+    runs-on: ubuntu-latest
+    # Only files under dags/ or dataflow/ trigger this job
+    if: |
+      contains(toJson(github.event.commits.*.modified + github.event.commits.*.added), 'dags/')
+      || contains(toJson(github.event.commits.*.modified + github.event.commits.*.added), 'dataflow/')
+
+    permissions:
+      contents: read
+      id-token: write   # required for Workload Identity Federation
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Resolve Composer DAGs bucket
+        id: bucket
+        run: |
+          PREFIX=$(gcloud composer environments describe ${{ env.COMPOSER_ENV }} \
+            --location=${{ env.REGION }} \
+            --project=${{ env.PROJECT_ID }} \
+            --format="value(config.dagGcsPrefix)")
+          echo "dag_prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync DAG file
+        run: |
+          gsutil cp dags/telecom_batch_pipeline.py \
+            ${{ steps.bucket.outputs.dag_prefix }}/
+
+      - name: Sync Dataflow pipeline files (no pycache)
+        run: |
+          gsutil -m rsync -r -x ".*__pycache__.*|.*\.pyc$" \
+            dataflow/ \
+            ${{ steps.bucket.outputs.dag_prefix }}/dataflow/
+
+      - name: Verify DAG parses in Airflow
+        run: |
+          gcloud composer environments run ${{ env.COMPOSER_ENV }} \
+            --location=${{ env.REGION }} \
+            --project=${{ env.PROJECT_ID }} \
+            dags list -- --output=table 2>&1 | grep -q "telecom_batch_pipeline" \
+            && echo "DAG verified in Airflow." \
+            || (echo "ERROR: DAG not found after deploy." && exit 1)
+
+  # ── 2. Terraform plan on infra changes ─────────────────────────────────────
+  terraform-plan:
+    name: Terraform plan
+    runs-on: ubuntu-latest
+    if: contains(toJson(github.event.commits.*.modified + github.event.commits.*.added), 'terraform/')
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.DEPLOYER_SA }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.5"
+
+      - name: terraform init
+        working-directory: terraform
+        run: terraform init
+
+      - name: terraform plan
+        working-directory: terraform
+        run: terraform plan -out=tfplan
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: terraform/tfplan
+          retention-days: 7

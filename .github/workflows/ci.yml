@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+env:
+  PROJECT_ID: telecom-analytics-platform
+  REGION: us-central1
+  TF_DIR: terraform
+
+jobs:
+  # ── 1. Guard against accidental PII / secret commits ──────────────────────
+  secret-scan:
+    name: Secret & PII scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Block CSV data files
+        run: |
+          if git diff --name-only origin/main...HEAD | grep -E '\.csv$'; then
+            echo "ERROR: CSV files detected in commit. Remove them — they may contain PII."
+            exit 1
+          fi
+
+      - name: Block credential files
+        run: |
+          if git diff --name-only origin/main...HEAD | grep -E '(service.account.*\.json|credentials\.json|\.env$)'; then
+            echo "ERROR: Potential credential file detected."
+            exit 1
+          fi
+
+  # ── 2. Python lint — DAG and Dataflow files ────────────────────────────────
+  python-lint:
+    name: Python lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install linters
+        run: pip install flake8 apache-beam[gcp] apache-airflow apache-airflow-providers-google --quiet
+
+      - name: flake8 — DAG
+        run: flake8 dags/ --max-line-length=120 --ignore=E501,W503
+
+      - name: flake8 — Dataflow
+        run: flake8 dataflow/ --max-line-length=120 --ignore=E501,W503
+
+      - name: DAG import check
+        run: |
+          python -c "
+          import ast, sys, pathlib
+          errors = []
+          for f in pathlib.Path('dags').glob('*.py'):
+              try:
+                  ast.parse(f.read_text())
+              except SyntaxError as e:
+                  errors.append(f'{f}: {e}')
+          if errors:
+              print('\n'.join(errors)); sys.exit(1)
+          print('All DAG files parse cleanly.')
+          "
+
+  # ── 3. Terraform validate & format check ──────────────────────────────────
+  terraform:
+    name: Terraform validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.5"
+
+      - name: terraform init (local backend for CI)
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init -backend=false
+
+      - name: terraform fmt check
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform fmt -check -recursive
+
+      - name: terraform validate
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform validate
