@@ -182,6 +182,190 @@ DIMENSION_SQL = {
     """,
 }
 
+VIEW_SQL = {
+    "vw_customer_360": """
+        CREATE OR REPLACE VIEW `telecom-analytics-platform.telecom_mart.vw_customer_360` AS
+        WITH recharge_agg AS (
+          SELECT customer_key,
+            COUNT(*) AS total_recharges,
+            COUNT(CASE WHEN is_success THEN 1 END) AS successful_recharges,
+            SUM(CASE WHEN is_success THEN amount END) AS total_spend,
+            AVG(CASE WHEN is_success THEN amount END) AS avg_recharge_amount,
+            MAX(CASE WHEN is_success THEN recharge_date END) AS last_recharge_date
+          FROM `telecom-analytics-platform.telecom_mart.fact_recharge`
+          GROUP BY customer_key
+        ),
+        call_agg AS (
+          SELECT caller_customer_key AS customer_key,
+            COUNT(*) AS total_calls_made,
+            SUM(call_duration_minutes) AS total_call_minutes,
+            ROUND(AVG(call_duration_minutes), 2) AS avg_call_duration_minutes,
+            SUM(call_cost) AS total_call_cost,
+            MAX(call_date) AS last_call_date
+          FROM `telecom-analytics-platform.telecom_mart.fact_cdr`
+          WHERE caller_customer_key IS NOT NULL
+          GROUP BY caller_customer_key
+        ),
+        sim_agg AS (
+          SELECT customer_key,
+            COUNT(*) AS total_sims,
+            COUNT(CASE WHEN is_active THEN 1 END) AS active_sims,
+            COUNT(CASE WHEN is_blocked THEN 1 END) AS blocked_sims
+          FROM `telecom-analytics-platform.telecom_mart.dim_sim_card`
+          GROUP BY customer_key
+        ),
+        device_agg AS (
+          SELECT customer_key,
+            COUNT(*) AS total_devices,
+            MIN(device_model) AS primary_device_model,
+            MIN(manufacturer) AS primary_manufacturer
+          FROM `telecom-analytics-platform.telecom_mart.dim_device`
+          GROUP BY customer_key
+        )
+        SELECT
+          c.customer_key, c.customer_id, c.full_name, c.email_masked, c.phone_masked,
+          c.city, c.state, c.zip_code, c.plan_type, c.status, c.is_active,
+          c.signup_date, c.tenure_months, c.tenure_segment,
+          COALESCE(r.total_recharges, 0) AS total_recharges,
+          COALESCE(r.successful_recharges, 0) AS successful_recharges,
+          COALESCE(r.total_spend, 0.0) AS total_spend,
+          COALESCE(r.avg_recharge_amount, 0.0) AS avg_recharge_amount,
+          r.last_recharge_date,
+          DATE_DIFF(CURRENT_DATE(), r.last_recharge_date, DAY) AS days_since_last_recharge,
+          COALESCE(ca.total_calls_made, 0) AS total_calls_made,
+          COALESCE(ca.total_call_minutes, 0.0) AS total_call_minutes,
+          COALESCE(ca.avg_call_duration_minutes, 0.0) AS avg_call_duration_minutes,
+          COALESCE(ca.total_call_cost, 0.0) AS total_call_cost,
+          ca.last_call_date,
+          DATE_DIFF(CURRENT_DATE(), ca.last_call_date, DAY) AS days_since_last_call,
+          COALESCE(d.total_devices, 0) AS total_devices,
+          d.primary_device_model, d.primary_manufacturer,
+          COALESCE(s.total_sims, 0) AS total_sims,
+          COALESCE(s.active_sims, 0) AS active_sims,
+          COALESCE(s.blocked_sims, 0) AS blocked_sims
+        FROM `telecom-analytics-platform.telecom_mart.dim_customer` AS c
+        LEFT JOIN recharge_agg AS r  ON c.customer_key = r.customer_key
+        LEFT JOIN call_agg     AS ca ON c.customer_key = ca.customer_key
+        LEFT JOIN sim_agg      AS s  ON c.customer_key = s.customer_key
+        LEFT JOIN device_agg   AS d  ON c.customer_key = d.customer_key
+    """,
+    "vw_cdr_daily_summary": """
+        CREATE OR REPLACE VIEW `telecom-analytics-platform.telecom_mart.vw_cdr_daily_summary` AS
+        SELECT
+          call_date, call_type, time_of_day,
+          COUNT(*) AS total_calls,
+          COUNT(DISTINCT caller_number) AS unique_callers,
+          COUNT(DISTINCT receiver_number) AS unique_receivers,
+          COUNT(DISTINCT cell_tower_id) AS active_towers,
+          SUM(call_duration_minutes) AS total_duration_minutes,
+          ROUND(AVG(call_duration_minutes), 2) AS avg_duration_minutes,
+          MAX(call_duration_minutes) AS max_duration_minutes,
+          ROUND(SUM(call_cost), 2) AS total_call_cost,
+          ROUND(AVG(call_cost), 2) AS avg_call_cost
+        FROM `telecom-analytics-platform.telecom_mart.fact_cdr`
+        GROUP BY call_date, call_type, time_of_day
+    """,
+    "vw_recharge_trends": """
+        CREATE OR REPLACE VIEW `telecom-analytics-platform.telecom_mart.vw_recharge_trends` AS
+        SELECT
+          recharge_date, recharge_day, time_of_day, plan_type,
+          payment_method, amount_band, tenure_segment,
+          COUNT(*) AS total_transactions,
+          COUNT(CASE WHEN is_success THEN 1 END) AS successful_transactions,
+          COUNT(CASE WHEN NOT is_success THEN 1 END) AS failed_transactions,
+          ROUND(SAFE_DIVIDE(COUNT(CASE WHEN is_success THEN 1 END), COUNT(*)) * 100, 2) AS success_rate_pct,
+          ROUND(SUM(CASE WHEN is_success THEN amount END), 2) AS total_revenue,
+          ROUND(AVG(CASE WHEN is_success THEN amount END), 2) AS avg_recharge_amount,
+          MAX(CASE WHEN is_success THEN amount END) AS max_recharge_amount,
+          COUNT(DISTINCT customer_id) AS unique_customers
+        FROM `telecom-analytics-platform.telecom_mart.fact_recharge`
+        GROUP BY recharge_date, recharge_day, time_of_day, plan_type, payment_method, amount_band, tenure_segment
+    """,
+    "vw_churn_signals": """
+        CREATE OR REPLACE VIEW `telecom-analytics-platform.telecom_mart.vw_churn_signals` AS
+        WITH last_recharge AS (
+          SELECT customer_key,
+            MAX(CASE WHEN is_success THEN recharge_date END) AS last_successful_recharge,
+            COUNT(CASE WHEN is_success THEN 1 END) AS total_successful_recharges,
+            COUNT(CASE WHEN NOT is_success THEN 1 END) AS total_failed_recharges
+          FROM `telecom-analytics-platform.telecom_mart.fact_recharge`
+          GROUP BY customer_key
+        ),
+        last_call AS (
+          SELECT caller_customer_key AS customer_key,
+            MAX(call_date) AS last_call_date,
+            COUNT(*) AS total_calls
+          FROM `telecom-analytics-platform.telecom_mart.fact_cdr`
+          WHERE caller_customer_key IS NOT NULL
+          GROUP BY caller_customer_key
+        ),
+        sim_status AS (
+          SELECT customer_key,
+            COUNTIF(is_blocked) AS blocked_sims,
+            COUNTIF(is_active) AS active_sims,
+            COUNTIF(is_inactive) AS inactive_sims
+          FROM `telecom-analytics-platform.telecom_mart.dim_sim_card`
+          GROUP BY customer_key
+        )
+        SELECT
+          c.customer_key, c.customer_id, c.full_name, c.phone_masked,
+          c.plan_type, c.status, c.tenure_months, c.tenure_segment,
+          r.last_successful_recharge,
+          DATE_DIFF(CURRENT_DATE(), r.last_successful_recharge, DAY) AS days_since_last_recharge,
+          COALESCE(r.total_successful_recharges, 0) AS total_successful_recharges,
+          COALESCE(r.total_failed_recharges, 0) AS total_failed_recharges,
+          ca.last_call_date,
+          DATE_DIFF(CURRENT_DATE(), ca.last_call_date, DAY) AS days_since_last_call,
+          COALESCE(ca.total_calls, 0) AS total_calls,
+          COALESCE(s.blocked_sims, 0) AS blocked_sims,
+          COALESCE(s.active_sims, 0) AS active_sims,
+          COALESCE(s.inactive_sims, 0) AS inactive_sims,
+          LEAST(100, GREATEST(0,
+            CASE WHEN DATE_DIFF(CURRENT_DATE(), r.last_successful_recharge, DAY) > 30 THEN 30 ELSE 0 END +
+            CASE WHEN DATE_DIFF(CURRENT_DATE(), ca.last_call_date, DAY) > 14           THEN 20 ELSE 0 END +
+            CASE WHEN COALESCE(s.blocked_sims, 0) > 0                                 THEN 25 ELSE 0 END +
+            CASE WHEN c.status != 'ACTIVE'                                             THEN 15 ELSE 0 END +
+            CASE WHEN c.tenure_months < 3                                              THEN 10 ELSE 0 END
+          )) AS churn_risk_score,
+          CASE
+            WHEN LEAST(100, GREATEST(0,
+              CASE WHEN DATE_DIFF(CURRENT_DATE(), r.last_successful_recharge, DAY) > 30 THEN 30 ELSE 0 END +
+              CASE WHEN DATE_DIFF(CURRENT_DATE(), ca.last_call_date, DAY) > 14           THEN 20 ELSE 0 END +
+              CASE WHEN COALESCE(s.blocked_sims, 0) > 0                                 THEN 25 ELSE 0 END +
+              CASE WHEN c.status != 'ACTIVE'                                             THEN 15 ELSE 0 END +
+              CASE WHEN c.tenure_months < 3                                              THEN 10 ELSE 0 END
+            )) >= 60 THEN 'High'
+            WHEN LEAST(100, GREATEST(0,
+              CASE WHEN DATE_DIFF(CURRENT_DATE(), r.last_successful_recharge, DAY) > 30 THEN 30 ELSE 0 END +
+              CASE WHEN DATE_DIFF(CURRENT_DATE(), ca.last_call_date, DAY) > 14           THEN 20 ELSE 0 END +
+              CASE WHEN COALESCE(s.blocked_sims, 0) > 0                                 THEN 25 ELSE 0 END +
+              CASE WHEN c.status != 'ACTIVE'                                             THEN 15 ELSE 0 END +
+              CASE WHEN c.tenure_months < 3                                              THEN 10 ELSE 0 END
+            )) >= 30 THEN 'Medium'
+            ELSE 'Low'
+          END AS churn_risk_label
+        FROM `telecom-analytics-platform.telecom_mart.dim_customer` AS c
+        LEFT JOIN last_recharge AS r  ON c.customer_key = r.customer_key
+        LEFT JOIN last_call     AS ca ON c.customer_key = ca.customer_key
+        LEFT JOIN sim_status    AS s  ON c.customer_key = s.customer_key
+    """,
+    "vw_network_hotspots": """
+        CREATE OR REPLACE VIEW `telecom-analytics-platform.telecom_mart.vw_network_hotspots` AS
+        SELECT
+          cell_tower_id, call_date, call_type, time_of_day,
+          COUNT(*) AS total_calls,
+          COUNT(DISTINCT caller_number) AS unique_callers,
+          ROUND(SUM(call_duration_minutes), 2) AS total_duration_minutes,
+          ROUND(AVG(call_duration_minutes), 2) AS avg_duration_minutes,
+          ROUND(SUM(call_cost), 2) AS total_call_cost,
+          APPROX_TOP_COUNT(call_hour, 1)[OFFSET(0)].value AS peak_hour,
+          DENSE_RANK() OVER (PARTITION BY call_date ORDER BY COUNT(*) DESC) AS daily_load_rank
+        FROM `telecom-analytics-platform.telecom_mart.fact_cdr`
+        WHERE cell_tower_id IS NOT NULL
+        GROUP BY cell_tower_id, call_date, call_type, time_of_day
+    """,
+}
+
 FACT_SQL = {
     "fact_cdr": """
         CREATE OR REPLACE TABLE `telecom-analytics-platform.telecom_mart.fact_cdr` AS
@@ -298,4 +482,18 @@ with DAG(
         for tid, sql in FACT_SQL.items():
             bq_op(tid, sql)
 
-    ingest_raw >> staging >> dimensions >> facts
+    with TaskGroup("mart_views") as mart_views:
+        for tid, sql in VIEW_SQL.items():
+            bq_op(tid, sql)
+
+    notify = BashOperator(
+        task_id="notify_pipeline_complete",
+        bash_command=(
+            "echo 'Pipeline complete: raw -> staging -> dimensions -> facts -> views'"
+            " | gcloud logging write telecom-pipeline - --severity=INFO"
+            f" --project={PROJECT}"
+        ),
+        do_xcom_push=False,
+    )
+
+    ingest_raw >> staging >> dimensions >> facts >> mart_views >> notify
