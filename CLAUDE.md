@@ -13,22 +13,45 @@ Telecom analytics platform on GCP. Ingests CSV data from GCS, validates and mask
 ## Architecture
 
 ```
-GCS (raw-data bucket)
-  └── CSV files (customers, CDR, recharge, SIM, devices)
-        └── Dataflow batch pipeline (Apache Beam)
-              ├── Valid records → BigQuery (telecom_raw → telecom_staging → telecom_mart)
-              └── Invalid records → GCS dead-letter bucket (JSONL)
+┌─ BATCH ──────────────────────────────────────────────────────────────────┐
+│ GCS (raw-data bucket)                                                    │
+│   └── CSV files (customers, CDR, recharge, SIM, devices)                │
+│         └── Dataflow batch pipeline (Apache Beam)           [daily 02:00]│
+│               ├── Valid records → BigQuery                               │
+│               │     telecom_raw → telecom_staging → telecom_mart         │
+│               │     └── mart_views (5 BQ views refreshed after facts)   │
+│               └── Invalid records → GCS dead-letter bucket (JSONL)      │
+└──────────────────────────────────────────────────────────────────────────┘
+
+┌─ STREAMING ──────────────────────────────────────────────────────────────┐
+│ simulator/recharge_publisher.py                                          │
+│   └── Pub/Sub topic: telecom-recharge-events                            │
+│         └── Dataflow streaming pipeline (Apache Beam)      [always on]  │
+│               ├── Valid records → telecom_streaming.streaming_recharge_raw│
+│               ├── 5-min windowed agg → telecom_streaming.streaming_recharge_agg│
+│               └── Invalid records → Pub/Sub dead-letter topic           │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Beam pipeline flow** (`dataflow/batch/customers/main.py`):
+**Batch Beam pipeline flow** (`dataflow/batch/customers/main.py`):
 1. `ParseCsvFile` — reads CSV from GCS, attaches `source_file`
 2. `ValidateAndTagRecord` — tags records as `valid` or `invalid` using `validators.py`
 3. Valid path: `mask_customer_record` (masks email/phone/address, SHA-256 hashes SSN) → `AddMetadata` (adds `ingestion_ts`) → BigQuery
 4. Invalid path: serialized as JSON → GCS dead-letter
 
-**BigQuery datasets**: `telecom_raw`, `telecom_staging`, `telecom_mart`
+**Streaming Beam pipeline flow** (`dataflow/streaming/recharge/main.py`):
+1. `ReadFromPubSub` — reads JSON messages from `telecom-recharge-events-sub`
+2. `ParsePubSubMessage` — deserialises JSON bytes
+3. `ValidateAndTag` — tags records as `valid` or `invalid`
+4. Valid path: `EnrichRecord` (adds `ingestion_ts`, normalises fields) → `streaming_recharge_raw` (STORAGE_WRITE_API, exactly-once)
+5. Windowed path: 5-min `FixedWindows` keyed by `payment_method` → `streaming_recharge_agg`
+6. Invalid path: published to `telecom-recharge-dead-letter` Pub/Sub topic
 
-**Pub/Sub topics** (for future streaming): `telecom-usage-events`, `telecom-sms-events`, `telecom-recharge-events`
+**BigQuery datasets**: `telecom_raw`, `telecom_staging`, `telecom_mart`, `telecom_streaming`
+
+**Mart views** (`telecom_mart`): `vw_customer_360`, `vw_cdr_daily_summary`, `vw_recharge_trends`, `vw_churn_signals`, `vw_network_hotspots`
+
+**Pub/Sub topics**: `telecom-recharge-events`, `telecom-usage-events`, `telecom-sms-events`, `telecom-recharge-dead-letter`
 
 ## Common Commands
 
@@ -55,6 +78,32 @@ python main.py \
 
 ### Run pipeline on Dataflow
 Same as above but with `--runner=DataflowRunner`.
+
+### Run recharge event simulator
+```bash
+# Dry-run (print events to stdout)
+python simulator/recharge_publisher.py --project telecom-analytics-platform --dry-run
+
+# Publish at 1 event/sec for 60 seconds
+python simulator/recharge_publisher.py --project telecom-analytics-platform --rate 1 --duration 60
+```
+
+### Run streaming pipeline on Dataflow
+```bash
+cd dataflow/streaming
+pip install apache-beam[gcp] google-cloud-pubsub
+python recharge/main.py \
+  --input_subscription=projects/telecom-analytics-platform/subscriptions/telecom-recharge-events-sub \
+  --output_table=telecom-analytics-platform:telecom_streaming.streaming_recharge_raw \
+  --agg_table=telecom-analytics-platform:telecom_streaming.streaming_recharge_agg \
+  --dead_letter_topic=projects/telecom-analytics-platform/topics/telecom-recharge-dead-letter \
+  --runner=DataflowRunner \
+  --project=telecom-analytics-platform \
+  --region=us-central1 \
+  --temp_location=gs://telecom-analytics-platform-dataflow-temp/temp \
+  --staging_location=gs://telecom-analytics-platform-dataflow-temp/staging \
+  --streaming
+```
 
 ### Terraform
 ```bash
