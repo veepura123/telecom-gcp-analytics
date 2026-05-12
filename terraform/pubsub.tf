@@ -62,3 +62,37 @@ resource "google_pubsub_subscription" "recharge_dead_letter_sub" {
   retain_acked_messages      = true
   ack_deadline_seconds       = 60
 }
+
+# Dead-letter topic for invalid streaming CDR events
+resource "google_pubsub_topic" "cdr_dead_letter" {
+  name                       = "telecom-cdr-dead-letter"
+  message_retention_duration = "604800s"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_pubsub_subscription" "cdr_dead_letter_sub" {
+  name  = "telecom-cdr-dead-letter-sub"
+  topic = google_pubsub_topic.cdr_dead_letter.id
+
+  message_retention_duration = "604800s"
+  retain_acked_messages      = true
+  ack_deadline_seconds       = 60
+}
+
+# Dead-letter topic for invalid streaming SMS events
+resource "google_pubsub_topic" "sms_dead_letter" {
+  name                       = "telecom-sms-dead-letter"
+  message_retention_duration = "604800s"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_pubsub_subscription" "sms_dead_letter_sub" {
+  name  = "telecom-sms-dead-letter-sub"
+  topic = google_pubsub_topic.sms_dead_letter.id
+
+  message_retention_duration = "604800s"
+  retain_acked_messages      = true
+  ack_deadline_seconds       = 60
+}

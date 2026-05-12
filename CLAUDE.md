@@ -24,12 +24,23 @@ Telecom analytics platform on GCP. Ingests CSV data from GCS, validates and mask
 └──────────────────────────────────────────────────────────────────────────┘
 
 ┌─ STREAMING ──────────────────────────────────────────────────────────────┐
-│ simulator/recharge_publisher.py                                          │
-│   └── Pub/Sub topic: telecom-recharge-events                            │
-│         └── Dataflow streaming pipeline (Apache Beam)      [always on]  │
-│               ├── Valid records → telecom_streaming.streaming_recharge_raw│
-│               ├── 5-min windowed agg → telecom_streaming.streaming_recharge_agg│
-│               └── Invalid records → Pub/Sub dead-letter topic           │
+│ simulator/recharge_publisher.py → telecom-recharge-events               │
+│   └── dataflow/streaming/recharge/main.py          [always on]          │
+│         ├── streaming_recharge_raw  (valid events, partitioned by day)  │
+│         ├── streaming_recharge_agg  (5-min windows by payment_method)   │
+│         └── telecom-recharge-dead-letter  (invalid events)              │
+│                                                                          │
+│ simulator/cdr_publisher.py → telecom-usage-events                       │
+│   └── dataflow/streaming/cdr/main.py               [always on]          │
+│         ├── streaming_cdr_raw  (valid events, phone-masked)             │
+│         ├── streaming_cdr_agg  (5-min windows by call_type + tower)     │
+│         └── telecom-cdr-dead-letter  (invalid events)                   │
+│                                                                          │
+│ simulator/sms_publisher.py → telecom-sms-events                         │
+│   └── dataflow/streaming/sms/main.py               [always on]          │
+│         ├── streaming_sms_raw  (valid events, phone-masked)             │
+│         ├── streaming_sms_agg  (5-min windows by sms_type)              │
+│         └── telecom-sms-dead-letter  (invalid events)                   │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -51,7 +62,8 @@ Telecom analytics platform on GCP. Ingests CSV data from GCS, validates and mask
 
 **Mart views** (`telecom_mart`): `vw_customer_360`, `vw_cdr_daily_summary`, `vw_recharge_trends`, `vw_churn_signals`, `vw_network_hotspots`
 
-**Pub/Sub topics**: `telecom-recharge-events`, `telecom-usage-events`, `telecom-sms-events`, `telecom-recharge-dead-letter`
+**Pub/Sub topics**: `telecom-recharge-events`, `telecom-usage-events`, `telecom-sms-events`
+**Dead-letter topics**: `telecom-recharge-dead-letter`, `telecom-cdr-dead-letter`, `telecom-sms-dead-letter`
 
 ## Common Commands
 
@@ -88,18 +100,40 @@ python simulator/recharge_publisher.py --project telecom-analytics-platform --dr
 python simulator/recharge_publisher.py --project telecom-analytics-platform --rate 1 --duration 60
 ```
 
-### Run streaming pipeline on Dataflow
+### Run streaming pipelines on Dataflow
 ```bash
 cd dataflow/streaming
 pip install apache-beam[gcp] google-cloud-pubsub
+
+# Recharge
 python recharge/main.py \
   --input_subscription=projects/telecom-analytics-platform/subscriptions/telecom-recharge-events-sub \
   --output_table=telecom-analytics-platform:telecom_streaming.streaming_recharge_raw \
   --agg_table=telecom-analytics-platform:telecom_streaming.streaming_recharge_agg \
   --dead_letter_topic=projects/telecom-analytics-platform/topics/telecom-recharge-dead-letter \
-  --runner=DataflowRunner \
-  --project=telecom-analytics-platform \
-  --region=us-central1 \
+  --runner=DataflowRunner --project=telecom-analytics-platform --region=us-central1 \
+  --temp_location=gs://telecom-analytics-platform-dataflow-temp/temp \
+  --staging_location=gs://telecom-analytics-platform-dataflow-temp/staging \
+  --streaming
+
+# CDR
+python cdr/main.py \
+  --input_subscription=projects/telecom-analytics-platform/subscriptions/telecom-usage-events-sub \
+  --output_table=telecom-analytics-platform:telecom_streaming.streaming_cdr_raw \
+  --agg_table=telecom-analytics-platform:telecom_streaming.streaming_cdr_agg \
+  --dead_letter_topic=projects/telecom-analytics-platform/topics/telecom-cdr-dead-letter \
+  --runner=DataflowRunner --project=telecom-analytics-platform --region=us-central1 \
+  --temp_location=gs://telecom-analytics-platform-dataflow-temp/temp \
+  --staging_location=gs://telecom-analytics-platform-dataflow-temp/staging \
+  --streaming
+
+# SMS
+python sms/main.py \
+  --input_subscription=projects/telecom-analytics-platform/subscriptions/telecom-sms-events-sub \
+  --output_table=telecom-analytics-platform:telecom_streaming.streaming_sms_raw \
+  --agg_table=telecom-analytics-platform:telecom_streaming.streaming_sms_agg \
+  --dead_letter_topic=projects/telecom-analytics-platform/topics/telecom-sms-dead-letter \
+  --runner=DataflowRunner --project=telecom-analytics-platform --region=us-central1 \
   --temp_location=gs://telecom-analytics-platform-dataflow-temp/temp \
   --staging_location=gs://telecom-analytics-platform-dataflow-temp/staging \
   --streaming
